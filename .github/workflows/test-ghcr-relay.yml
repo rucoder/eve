@@ -1,0 +1,168 @@
+# Copyright (c) 2026, Zededa, Inc.
+# SPDX-License-Identifier: Apache-2.0
+---
+# DO NOT MERGE. Tries evetest-relay-eve-image and evetest-pr-images-cleanup.sh
+# in a fork, with fake EVE images of random (incompressible) content in place
+# of a PR build. The images are tagged as images of lf-edge/eve#7307, so that
+# each run's superseded step deletes the images of the runs before it; a re-run
+# finds its images in the registry and copies nothing.
+name: Test the EVE image relay
+
+on:  # yamllint disable-line rule:truthy
+  push:
+    branches: [test/ghcr-relay]
+  workflow_dispatch:
+    inputs:
+      build-runner:
+        description: runs-on of the fake build, as JSON
+        default: '"ubuntu-latest"'
+
+permissions:
+  contents: read
+
+env:
+  EVE_IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/eve-pr
+  PR: '7307'
+  PR_REPO: lf-edge/eve
+  EVE_VERSION: 0.0.0-pr7307-relaytest${{ github.run_id }}
+
+jobs:
+  fake-build:
+    name: Fake EVE ${{ matrix.hypervisor }} build (${{ matrix.mb }} MB)
+    runs-on: ${{ fromJSON(inputs.build-runner || '"ubuntu-latest"') }}
+    strategy:
+      matrix:
+        include:
+          - hypervisor: kvm
+            mb: 1700
+          - hypervisor: k
+            mb: 4400
+    steps:
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Build and save an image with one layer of random data
+        env:
+          HV: ${{ matrix.hypervisor }}
+          MB: ${{ matrix.mb }}
+        run: |
+          IMAGE="evebuild/pr:$EVE_VERSION-$HV-amd64"
+          printf 'FROM busybox:1.37\nRUN head -c %s /dev/urandom > /blob\n' "$((MB * 1000000))" |
+            docker build -q -t "$IMAGE" -
+          docker save -o "eve-$HV-amd64-generic.tar" "$IMAGE"
+          docker rmi "$IMAGE"
+          ls -l "eve-$HV-amd64-generic.tar"
+          df -h /
+
+      # As build-eve uploads it.
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f  # v7.0.0
+        with:
+          name: eve-${{ matrix.hypervisor }}-amd64-generic
+          path: eve-${{ matrix.hypervisor }}-amd64-generic.tar
+          retention-days: 1
+
+  # As relay-eve-images in evetest-pr.yml.
+  relay:
+    name: Relay the EVE ${{ matrix.hypervisor }} image to the registry
+    needs: fake-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+      pull-requests: read
+    strategy:
+      fail-fast: false
+      matrix:
+        hypervisor: [kvm, k]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          sparse-checkout: |
+            .github/actions/evetest-relay-eve-image
+            tools/evetest-pr-images-cleanup.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: ./.github/actions/evetest-relay-eve-image
+        with:
+          hypervisor: ${{ matrix.hypervisor }}
+          arch: amd64
+          platform: generic
+          repo: ${{ env.EVE_IMAGE_REPO }}
+          version: ${{ env.EVE_VERSION }}
+          source-run-id: ${{ github.run_id }}
+
+      - name: Delete the PR's images of earlier commits
+        if: ${{ !cancelled() && matrix.hypervisor == 'kvm' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ env.PR_REPO }}
+          IMAGE_REPO: ${{ env.EVE_IMAGE_REPO }}
+        run: |
+          HEAD_SHA=$(gh api "repos/$GH_REPO/pulls/$PR" --jq .head.sha)
+          tools/evetest-pr-images-cleanup.sh superseded "$PR" "$EVE_VERSION" "$HEAD_SHA"
+
+  # As a broker pulls it: anonymously once the package is public.
+  pull:
+    name: Pull the EVE ${{ matrix.hypervisor }} image
+    needs: relay
+    runs-on: ubuntu-latest
+    permissions:
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        hypervisor: [kvm, k]
+    steps:
+      - name: Pull the image and read its data
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ env.EVE_IMAGE_REPO }}:${{ env.EVE_VERSION }}-${{ matrix.hypervisor }}-amd64
+        run: |
+          start=$(date +%s)
+          if docker pull -q "$IMAGE"; then
+            how=anonymously
+          else
+            echo "Anonymous pull refused: the package is not public yet."
+            echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+            start=$(date +%s)
+            docker pull -q "$IMAGE"
+            how="with the workflow's token"
+          fi
+          echo "Pulled $IMAGE $how in $(( $(date +%s) - start ))s"
+          docker run --rm "$IMAGE" wc -c /blob
+
+  sweep:
+    name: Sweep the registry (dry run)
+    needs: relay
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          sparse-checkout: |
+            tools/evetest-pr-images-cleanup.sh
+            tools/evetest-pr-images-cleanup-test.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Test the cleanup script
+        run: tools/evetest-pr-images-cleanup-test.sh
+
+      - name: List what a sweep would delete
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ env.PR_REPO }}
+          IMAGE_REPO: ${{ env.EVE_IMAGE_REPO }}
+          DRY_RUN: 'true'
+        run: tools/evetest-pr-images-cleanup.sh sweep
