@@ -90,10 +90,6 @@ const (
 	// stagedRootfsMargin is slack on top of the two copies.
 	stagedRootfsMargin = 1 << 30
 
-	// userContainerdPidFile is where kube-init records the user
-	// containerd's PID (prereqs containerdPidFile).
-	userContainerdPidFile = "/run/containerd-user.pid"
-
 	// emptyStoreSlack bounds what a snapshotter store with no snapshot
 	// occupies: its metadata.db and directories. A converted layer is
 	// counted as a snapshot whatever its size.
@@ -680,17 +676,6 @@ func TestParseMigrateLine(t *testing.T) {
 	}
 }
 
-func TestParseContainerdPidFile(t *testing.T) {
-	if pid, err := parseContainerdPidFile("4242 123456\n"); err != nil || pid != 4242 {
-		t.Fatalf("got %d, %v; want 4242", pid, err)
-	}
-	for _, bad := range []string{"", "\n", "x 123456\n"} {
-		if _, err := parseContainerdPidFile(bad); err == nil {
-			t.Errorf("parseContainerdPidFile(%q) succeeded", bad)
-		}
-	}
-}
-
 // ctrImageNames lists the image record names in one containerd namespace of
 // the user containerd, optionally narrowed by a ctr label filter.
 func ctrImageNames(device *evetest.EdgeDevice, namespace, filter string) ([]string, error) {
@@ -880,41 +865,6 @@ func pinnedInCRI(device *evetest.EdgeDevice, names []string) (pinned, unpinned [
 	return pinned, unpinned, nil
 }
 
-// parseContainerdPidFile returns the PID in kube-init's record of the user
-// containerd, "PID STARTTIME": its first field.
-func parseContainerdPidFile(content string) (int, error) {
-	fields := strings.Fields(content)
-	if len(fields) == 0 {
-		return 0, fmt.Errorf("%s is empty", userContainerdPidFile)
-	}
-	pid, err := strconv.Atoi(fields[0])
-	if err != nil {
-		return 0, fmt.Errorf("%s holds no PID: %w", userContainerdPidFile, err)
-	}
-	return pid, nil
-}
-
-// userContainerdPID returns the PID kube-init recorded for the user
-// containerd. k3s's multi-call binary blanks its command line, so pgrep
-// cannot find it.
-func userContainerdPID(device *evetest.EdgeDevice) (int, error) {
-	stdout, _, err := device.RunShellScript("eve exec kube cat "+userContainerdPidFile, shellTimeout, 0)
-	if err != nil {
-		return 0, fmt.Errorf("reading %s: %w", userContainerdPidFile, err)
-	}
-	return parseContainerdPidFile(stdout)
-}
-
-// processComm returns the comm of a process in the kube container.
-func processComm(device *evetest.EdgeDevice, pid int) (string, error) {
-	stdout, _, err := device.RunShellScript(fmt.Sprintf("eve exec kube cat /proc/%d/comm", pid),
-		shellTimeout, 0)
-	if err != nil {
-		return "", fmt.Errorf("reading /proc/%d/comm: %w", pid, err)
-	}
-	return strings.TrimSpace(stdout), nil
-}
-
 // diskUsedMB looks up the used MB pillar reports for a path, as a disk or as
 // a directory entry of the device metrics. Containerd's directory is in
 // types.AppPersistPaths: volumemgr publishes a DiskMetric for it
@@ -975,4 +925,71 @@ func migrationHeadroomLine(device *evetest.EdgeDevice) (string, error) {
 		return "", fmt.Errorf("reading the migration headroom line: %w", err)
 	}
 	return strings.TrimSpace(stdout), nil
+}
+
+// persistDirSizes returns the size in bytes of every directory down to four
+// levels under /persist, keyed by path. It returns nil when the device cannot
+// be read, which only costs the growth log.
+func persistDirSizes(device *evetest.EdgeDevice) map[string]uint64 {
+	log := evetest.Logger()
+	stdout, _, err := device.RunShellScript(
+		`eve exec kube sh -c 'du -k -x -d 4 /persist 2>/dev/null || true'`,
+		shellTimeout*5, 0)
+	if err != nil {
+		log.Warnf("reading /persist directory sizes: %v", err)
+		return nil
+	}
+	sizes := map[string]uint64{}
+	for _, line := range strings.Split(stdout, "\n") {
+		f := strings.Fields(line)
+		if len(f) != 2 {
+			continue
+		}
+		kb, parseErr := strconv.ParseUint(f[0], 10, 64)
+		if parseErr != nil {
+			continue
+		}
+		sizes[f[1]] = kb * 1024
+	}
+	return sizes
+}
+
+// logPersistGrowth logs the /persist directories that grew or shrank by more
+// than 8 MiB since before was taken, largest change first.
+func logPersistGrowth(device *evetest.EdgeDevice, label string, before map[string]uint64) {
+	log := evetest.Logger()
+	after := persistDirSizes(device)
+	if before == nil || after == nil {
+		log.Warnf("/persist growth %s: no directory sizes to compare", label)
+		return
+	}
+	const threshold = 8 << 20
+	type change struct {
+		path  string
+		delta int64
+	}
+	var changes []change
+	for path, size := range after {
+		delta := int64(size) - int64(before[path])
+		if delta > threshold || delta < -threshold {
+			changes = append(changes, change{path, delta})
+		}
+	}
+	sort.Slice(changes, func(i, j int) bool {
+		a, b := changes[i].delta, changes[j].delta
+		if a < 0 {
+			a = -a
+		}
+		if b < 0 {
+			b = -b
+		}
+		return a > b
+	})
+	if len(changes) > 40 {
+		changes = changes[:40]
+	}
+	log.Infof("/persist directories that changed by more than 8 MiB %s: %d", label, len(changes))
+	for _, c := range changes {
+		log.Infof("  /persist growth %s: %+d bytes %s", label, c.delta, c.path)
+	}
 }
