@@ -475,7 +475,7 @@ func TestSnapshotterUpgrade(test *testing.T) {
 			log.Warnf("listing system pods: %v", podErr)
 		}
 		return ready
-	}, 15*time.Minute, 15*time.Second).Should(BeTrue(),
+	}, postUpgradeAppStartBudget, 15*time.Second).Should(BeTrue(),
 		"every pod in %v must be Ready", systemNamespaces)
 
 	device.WaitUntilAppIsRunning(appUUID, postUpgradeAppStartBudget)
