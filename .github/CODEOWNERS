@@ -44,6 +44,7 @@
 /pkg/installer/                       @eriknordmark @rucoder @rene @christoph-zededa
 /pkg/ipxe/                            @rene @milan-zededa
 /pkg/kube/                            @andrewd-zededa @naiming-zededa @rucoder
+/pkg/erofs-utils/                     @andrewd-zededa @naiming-zededa @rucoder
 /pkg/measure-config/                  @rucoder @shjala
 /pkg/memory-monitor/                  @christoph-zededa @eriknordmark
 /pkg/mkconf/                          @christoph-zededa

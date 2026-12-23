@@ -4,7 +4,6 @@
 image: eve-kube-images
 org: lfedge
 # The Dockerfile pulls upstream container images via skopeo and
-# apk-installs the build tools (skopeo and the toolchain for
-# the erofs-utils source build). All need network in the
+# apk-installs skopeo and python3. Both need network in the
 # linuxkit-builder buildkit sandbox — off by default.
 network: true

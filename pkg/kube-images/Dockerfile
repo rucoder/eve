@@ -5,26 +5,17 @@
 # kube-vip, the descheduler) as an OCI layout, layers already converted to
 # EROFS; it lands under /images in the kube container. Both stages run natively
 # on the builder; TARGETARCH decides what the payload holds.
+FROM --platform=$BUILDPLATFORM lfedge/eve-erofs-utils:824c9e68aa0982db2e3318785fbd85e9cfb45c9d AS erofs-utils
+
 FROM --platform=$BUILDPLATFORM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS erofs-tools
 
-ENV BUILD_PKGS="skopeo python3 build-base autoconf automake libtool pkgconf git \
-        lz4-dev zlib-dev xz-dev util-linux-dev"
+# The libraries mkfs.erofs and fsck.erofs link against come last.
+ENV BUILD_PKGS="skopeo python3 lz4-libs xz-libs zlib libuuid"
 RUN eve-alpine-deploy.sh
 
-# The same erofs-utils as pkg/kube (the mirror's 1.8.6 breaks usr-merge
-# layers): dev pinned by commit plus our patches. Keep the two in step.
-ARG EROFS_UTILS_COMMIT=5f61b0fd301c7e7cf7db11b9ddf800a4b1810565
-ADD https://github.com/erofs/erofs-utils.git#${EROFS_UTILS_COMMIT} /erofs-src
-COPY erofs-utils-patches/ /erofs-patches/
-WORKDIR /erofs-src
-RUN set -- /erofs-patches/*.patch && \
-    for p; do git apply "$p" || exit 1; done && \
-    EROFS_UTILS_VERSION="$(head -n1 VERSION)-g$(printf '%.8s' "$EROFS_UTILS_COMMIT")+$#patches" \
-        ./autogen.sh && \
-    ./configure --enable-lz4 && make -j"$(nproc)" && \
-    install -D -m0755 mkfs/mkfs.erofs /usr/local/sbin/mkfs.erofs && \
-    install -D -m0755 fsck/fsck.erofs /usr/local/sbin/fsck.erofs && \
-    mkfs.erofs --version
+# The same mkfs.erofs and fsck.erofs pkg/kube ships to the device.
+COPY --from=erofs-utils /usr/bin/mkfs.erofs /usr/bin/fsck.erofs /usr/local/sbin/
+RUN mkfs.erofs --version
 
 FROM erofs-tools AS build
 
