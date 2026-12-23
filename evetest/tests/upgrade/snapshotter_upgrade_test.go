@@ -55,6 +55,12 @@ const (
 	// longhorn components shipped with the new release (about 26 min when
 	// upgrading from 17.0.2-rc3).
 	postUpgradeAppStartBudget = appStartBudget + 40*time.Minute
+
+	// constrainedUpgradeBudget is how long the base OS update may take with
+	// /persist filled to its floor: download, containerd ingest and the write
+	// to the inactive partition each run 2 to 3 times slower than on a roomy
+	// disk and together exceeded the 20 minute default.
+	constrainedUpgradeBudget = 45 * time.Minute
 )
 
 // TestSnapshotterUpgrade verifies that upgrading an eve-k device from a
@@ -407,8 +413,12 @@ func TestSnapshotterUpgrade(test *testing.T) {
 	// Returns once the target's partition is reported active, i.e. once EVE
 	// has committed the update: kube-init held until then and only now moves
 	// the images and starts k3s.
+	var upgradeBudget []time.Duration
+	if constrainPersist {
+		upgradeBudget = []time.Duration{constrainedUpgradeBudget}
+	}
 	device.UpgradeEVE(targetVersion, evetest.HypervisorKubevirt,
-		evetest.BaseOSDatastoreHTTP, true, false)
+		evetest.BaseOSDatastoreHTTP, true, false, upgradeBudget...)
 	// A fresh report only: the last one stored can be the initial release's,
 	// from before the upgrade, and k3s is not up on the new one yet.
 	postUpdates, stopPostWatch := device.WatchClusterInfo()
